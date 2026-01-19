@@ -105,39 +105,14 @@ public class EntraIDMapper extends AbstractOIDCProtocolMapper implements OIDCAcc
             return;
         }
 
-        String idTokenHint = clientSessionCtx.getClientSession().getNote(CLIENT_NOTE_ID_TOKEN_HINT);
+        logContext(clientSessionCtx, keycloakSession, userSession);
 
-        // --- Extensive Debug Logging ---
-        // Log ClientSession Notes
-        logger.debug("--- ClientSession Notes ---");
-        clientSessionCtx.getClientSession().getNotes().forEach((key, value) -> logger.debugf("  %s: %s", key, value));
-        logger.debug("---------------------------");
-
-        // Log HTTP Request Parameters
-        HttpRequest request = keycloakSession.getContext().getHttpRequest();
-        logger.debug("--- HTTP Request Parameters ---");
-        request.getDecodedFormParameters().forEach((key, values) -> logger.debugf("  %s: %s", key, values));
-        logger.debug("-----------------------------");
-
-        // Log UserSession Notes
-        logger.debug("--- UserSession Notes ---");
-        userSession.getNotes().forEach((key, value) -> logger.debugf("  %s: %s", key, value));
-        logger.debug("-------------------------");
+        String idTokenHint = session.getNote(CLIENT_NOTE_ID_TOKEN_HINT);
 
         if (idTokenHint == null || idTokenHint.isEmpty())
         {
             logger.warnf("No 'id_token_hint' found in client session notes or request parameters. Default Keycloak 'sub' will be used.");
-            if (logger.isDebugEnabled())
-            {
-                try
-                {
-                    logger.debugf("Final Token Claims: %s", JsonSerialization.writeValueAsString(token));
-                }
-                catch (Exception e)
-                {
-                    logger.error("Failed to serialize token", e);
-                }
-            }
+            logToken(token);
             return;
         }
 
@@ -145,31 +120,25 @@ public class EntraIDMapper extends AbstractOIDCProtocolMapper implements OIDCAcc
         {
             // Decode the incoming ID Token Hint JWT
             JWSInput jwsInput = new JWSInput(idTokenHint);
-            JsonNode claims = jwsInput.readJsonContent(JsonNode.class);
-            logger.debugf("--- All claims from id_token_hint before mapping ---");
-            if (claims.isObject())
+            JsonNode hintClaims = jwsInput.readJsonContent(JsonNode.class);
+
+            if (logger.isDebugEnabled())
             {
-                claims.fields().forEachRemaining(entry -> logger.debugf("Claim '%s': %s", entry.getKey(), entry.getValue()));
+                logger.debugf("--- All claims from id_token_hint before mapping ---");
+                if (hintClaims.isObject())
+                {
+                    hintClaims.fields().forEachRemaining(entry -> logger.debugf("Claim '%s': %s", entry.getKey(), entry.getValue()));
+                }
+                logger.debugf("------------------------------------");
             }
-            logger.debugf("------------------------------------");
 
             // Extract the original 'sub' claim from the hint
-            String originalSub = claims.has(IDToken.SUBJECT) ? claims.get(IDToken.SUBJECT).asText() : null;
+            String originalSub = hintClaims.has(IDToken.SUBJECT) ? hintClaims.get(IDToken.SUBJECT).asText() : null;
 
             if (originalSub == null || originalSub.isEmpty())
             {
                 logger.warnf("'id_token_hint' was found but 'sub' claim was missing or empty. Default Keycloak 'sub' will be used.");
-                if (logger.isDebugEnabled())
-                {
-                    try
-                    {
-                        logger.debugf("Final Token Claims: %s", JsonSerialization.writeValueAsString(token));
-                    }
-                    catch (Exception e)
-                    {
-                        logger.error("Failed to serialize token", e);
-                    }
-                }
+                logToken(token);
                 return;
             }
 
@@ -180,56 +149,10 @@ public class EntraIDMapper extends AbstractOIDCProtocolMapper implements OIDCAcc
 
             // Add the 'amr' (Authentication Method Reference) claim
             String authMethod = userSession.getNote(USER_NOTE_AUTH_METHOD);
-            String amrToSet = AMR_OTP;
-            if (AUTH_METHOD_FIDO2.equals(authMethod))
-            {
-                amrToSet = AMR_FIDO;
-            }
+            String amrToSet = getAmrValue(authMethod);
 
-            boolean isAllowed = true;
-            String claimsNote = clientSessionCtx.getClientSession().getNote(CLIENT_NOTE_CLAIMS);
-            if (claimsNote != null && !claimsNote.isEmpty())
-            {
-                try
-                {
-                    JsonNode claimsReq = JsonSerialization.readValue(claimsNote, JsonNode.class);
-                    if (claimsReq != null && claimsReq.has(CLAIM_ID_TOKEN))
-                    {
-                        JsonNode idTokenReq = claimsReq.get(CLAIM_ID_TOKEN);
-                        if (idTokenReq.has(CLAIM_AMR))
-                        {
-                            JsonNode amrReq = idTokenReq.get(CLAIM_AMR);
-                            if (amrReq.has(CLAIM_VALUES))
-                            {
-                                JsonNode valuesNode = amrReq.get(CLAIM_VALUES);
-                                if (valuesNode.isArray())
-                                {
-                                    boolean found = false;
-                                    for (JsonNode value : valuesNode)
-                                    {
-                                        if (amrToSet.equals(value.asText()))
-                                        {
-                                            found = true;
-                                            break;
-                                        }
-                                    }
-                                    if (!found)
-                                    {
-                                        isAllowed = false;
-                                        logger.warnf("Requested amr value '%s' is not in the allowed values: %s", amrToSet, valuesNode);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                catch (Exception e)
-                {
-                    logger.warn("Failed to parse claims parameter from client session note", e);
-                }
-            }
-
-            if (isAllowed)
+            String claimsNote = session.getNote(CLIENT_NOTE_CLAIMS);
+            if (isAmrAllowed(claimsNote, amrToSet))
             {
                 logger.debugf("Setting amr claim to %s", amrToSet);
                 token.setOtherClaims(CLAIM_AMR, List.of(amrToSet));
@@ -245,6 +168,106 @@ public class EntraIDMapper extends AbstractOIDCProtocolMapper implements OIDCAcc
             logger.errorf(e, "Failed to parse 'id_token_hint'. It might be malformed. Default Keycloak 'sub' will be used.");
         }
 
+        logToken(token);
+    }
+
+    /**
+     * Logs the current context (ClientSession notes, HTTP parameters, UserSession notes) if debug logging is enabled.
+     */
+    private void logContext(ClientSessionContext clientSessionCtx, KeycloakSession keycloakSession, UserSessionModel userSession)
+    {
+        if (!logger.isDebugEnabled()) return;
+
+        // Log ClientSession Notes
+        logger.debug("--- ClientSession Notes ---");
+        clientSessionCtx.getClientSession().getNotes().forEach((key, value) -> logger.debugf("  %s: %s", key, value));
+        logger.debug("---------------------------");
+
+        // Log HTTP Request Parameters
+        HttpRequest request = keycloakSession.getContext().getHttpRequest();
+        logger.debug("--- HTTP Request Parameters ---");
+        request.getDecodedFormParameters().forEach((key, values) -> logger.debugf("  %s: %s", key, values));
+        logger.debug("-----------------------------");
+
+        // Log UserSession Notes
+        logger.debug("--- UserSession Notes ---");
+        userSession.getNotes().forEach((key, value) -> logger.debugf("  %s: %s", key, value));
+        logger.debug("-------------------------");
+    }
+
+    /**
+     * Determines the AMR value to set based on the authentication method stored in the user session.
+     *
+     * @param authMethod The authentication method from the user session note.
+     * @return "fido" if the method is "fido2", otherwise "otp".
+     */
+    private String getAmrValue(String authMethod)
+    {
+        if (AUTH_METHOD_FIDO2.equals(authMethod))
+        {
+            return AMR_FIDO;
+        }
+        return AMR_OTP;
+    }
+
+    /**
+     * Checks if the requested AMR value is allowed by the 'claims' parameter in the client session notes.
+     * <p>
+     * This method implements a fail-open logic: if the 'claims' parameter is missing, empty, or cannot be parsed,
+     * the AMR value is considered allowed. It only returns false if the 'claims' parameter explicitly restricts
+     * the 'amr' values and the requested value is not present in that list.
+     *
+     * @param claimsNote The 'claims' JSON string from the client session note.
+     * @param amrToSet   The AMR value that we intend to set.
+     * @return true if the AMR value is allowed or if no restriction could be determined; false otherwise.
+     */
+    private boolean isAmrAllowed(String claimsNote, String amrToSet)
+    {
+        if (claimsNote == null || claimsNote.isEmpty())
+        {
+            return true;
+        }
+
+        try
+        {
+            JsonNode claimsReq = JsonSerialization.readValue(claimsNote, JsonNode.class);
+            if (claimsReq != null && claimsReq.has(CLAIM_ID_TOKEN))
+            {
+                JsonNode idTokenReq = claimsReq.get(CLAIM_ID_TOKEN);
+                if (idTokenReq.has(CLAIM_AMR))
+                {
+                    JsonNode amrReq = idTokenReq.get(CLAIM_AMR);
+                    if (amrReq.has(CLAIM_VALUES))
+                    {
+                        JsonNode valuesNode = amrReq.get(CLAIM_VALUES);
+                        if (valuesNode.isArray())
+                        {
+                            for (JsonNode value : valuesNode)
+                            {
+                                if (amrToSet.equals(value.asText()))
+                                {
+                                    return true;
+                                }
+                            }
+                            logger.warnf("Requested amr value '%s' is not in the allowed values: %s", amrToSet, valuesNode);
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception e)
+        {
+            logger.warn("Failed to parse claims parameter from client session note", e);
+        }
+        return true;
+    }
+
+    /**
+     * Logs the serialized IDToken if debug logging is enabled.
+     */
+    private void logToken(IDToken token)
+    {
         if (logger.isDebugEnabled())
         {
             try

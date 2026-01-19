@@ -6,7 +6,7 @@
 
     <groupId>org.privacyidea</groupId>
     <artifactId>entra-id-eam-mapper</artifactId>
-    <version>1.0-SNAPSHOT</version>
+    <version>1.0</version>
     <name>Entra ID EAM Mapper</name>
     <description>A Keycloak Protocol Mapper to extend the ID Token with claims required for the Entra ID External Authentication Method (EAM)</description>
 
@@ -22,7 +22,6 @@
         </license>
     </licenses>
 
-    <!-- This section adds author information to the project -->
     <developers>
         <developer>
             <name>Nils Behlen</name>
